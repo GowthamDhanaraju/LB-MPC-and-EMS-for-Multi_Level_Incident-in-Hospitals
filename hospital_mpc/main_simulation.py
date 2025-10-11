@@ -2,126 +2,145 @@
 
 import matplotlib.pyplot as plt
 import numpy as np
+import time
 
 from . import config
-from .forecasting import get_forecasts, get_real_time_measurements
-from .models import ThermalZoneModel, BESSModel
-from .mpc_controller import SupervisoryMPC
+from .forecasting import get_ann_forecasts, get_real_time_measurements
+from .models import ThermalZoneModel, BESSModel, SCModel
+from .mpc_controller import SupervisoryMPC, RealTimeMPC
 
 def run_simulation():
-    """Main function to run the electro-thermal MPC simulation."""
+    """Main function to run the hierarchical electro-thermal MPC simulation."""
+    start_time = time.time()
     
-    # 1. Get 24-hour Forecasts
-    forecasts = get_forecasts()
+    # 1. Get 24-hour Forecasts using the ANN placeholder
+    forecasts = get_ann_forecasts()
     
-    # 2. Run Supervisory MPC to get the optimal 24-hour plan
-    mpc = SupervisoryMPC(forecasts)
-    optimal_plan = mpc.create_optimal_plan()
+    # 2. Run Level 1 Supervisory MPC to get the optimal 24-hour plan
+    sup_mpc = SupervisoryMPC(forecasts)
+    optimal_plan = sup_mpc.create_optimal_plan()
     
     if optimal_plan is None:
         return
 
-    # Unpack the optimal plan
     p_grid_plan, p_dg_plan, p_bess_plan, q_hvac_plan = optimal_plan.T
     p_hvac_plan = q_hvac_plan / config.HVAC_COP
     
-    # 3. Simulate the day, applying the plan and correcting for errors in real-time
-    print("\n⚡️ Starting real-time simulation loop...")
-    
-    # Initialize models
+    # 3. Initialize Level 2 MPC and system models
+    rt_mpc = RealTimeMPC()
     thermal_zone = ThermalZoneModel(initial_temp_c=23.5)
     bess = BESSModel()
+    sc = SCModel()
 
-    # History for plotting
+    # History for plotting at 1-minute resolution
     history = {
-        't_in_c': [], 'bess_soc': [], 'p_grid_kw': [], 'p_dg_kw': [],
-        'p_bess_kw': [], 'p_pv_kw': [], 'p_load_kw': [], 'cost': []
+        't_in_c': [], 'bess_soc': [], 'sc_soc': [], 'p_grid_kw': [], 
+        'p_dg_kw': [], 'p_bess_kw': [], 'p_sc_kw': [], 'p_pv_kw': [], 
+        'p_load_kw': [], 'cost': []
     }
 
+    print("\n⚡️ Starting Level 2 real-time simulation loop (1-min steps)...")
     cumulative_cost = 0
-    for k in range(config.TOTAL_STEPS):
-        # Get "real" measurements for the current step (forecast + noise)
-        real_measurements = get_real_time_measurements(forecasts, k)
-        
-        # --- Level 2: Real-Time Control Logic ---
-        planned_net_load = forecasts['uncontrollable_load_kw'][k] + p_hvac_plan[k] - forecasts['pv_kw'][k]
-        real_net_load = real_measurements['uncontrollable_load_kw'] + p_hvac_plan[k] - real_measurements['pv_kw']
-        
-        power_error_kw = real_net_load - planned_net_load
-        
-        p_bess_actual = p_bess_plan[k] + power_error_kw
-        p_bess_actual = np.clip(p_bess_actual, -config.BESS_MAX_POWER_KW, config.BESS_MAX_POWER_KW)
-        
-        p_grid_actual = p_grid_plan[k] + (power_error_kw - (p_bess_actual - p_bess_plan[k]))
-        p_dg_actual = p_dg_plan[k]
-        
-        # --- Update System State ---
-        internal_gain = forecasts['internal_gain_kw'][k]
-        t_in = thermal_zone.step(forecasts['t_out_c'][k], 0, internal_gain, q_hvac_plan[k])
-        soc = bess.step(p_bess_actual)
-        
-        # Calculate cost for this step
-        step_cost = (p_grid_actual * config.GRID_PRICE_TOU[k]) + \
-                    (config.DG_COST_A * p_dg_actual**2 + config.DG_COST_B * p_dg_actual + (config.DG_COST_C if p_dg_actual > 0 else 0))
-        cumulative_cost += step_cost
-        
-        # Store results
-        history['t_in_c'].append(t_in)
-        history['bess_soc'].append(soc)
-        history['p_grid_kw'].append(p_grid_actual)
-        history['p_dg_kw'].append(p_dg_actual)
-        history['p_bess_kw'].append(p_bess_actual)
-        history['p_pv_kw'].append(real_measurements['pv_kw'])
-        total_load = real_measurements['uncontrollable_load_kw'] + (q_hvac_plan[k]/config.HVAC_COP)
-        history['p_load_kw'].append(total_load)
-        history['cost'].append(cumulative_cost)
-        
-    print("✅ Simulation complete.")
+    for k_sup in range(config.SUPERVISORY_STEPS):
+        for k_rt in range(config.REALTIME_STEPS_PER_SUPERVISORY_STEP):
+            k_total = k_sup * config.REALTIME_STEPS_PER_SUPERVISORY_STEP + k_rt
+            
+            # Get "real" measurements for the current minute
+            real_measurements = get_real_time_measurements(forecasts, k_sup, k_rt)
+            
+            # --- Level 2: Real-Time Control Logic ---
+            # Determine the error between planned and actual power needs
+            planned_net_load = forecasts['uncontrollable_load_kw'][k_sup] + p_hvac_plan[k_sup] - forecasts['pv_kw'][k_sup]
+            real_net_load = real_measurements['uncontrollable_load_kw'] + p_hvac_plan[k_sup] - real_measurements['pv_kw']
+            power_error_kw = real_net_load - planned_net_load
+            
+            # Use RT_MPC to dispatch HESS and grid to correct the error
+            p_bess_correction, p_sc_correction, p_grid_correction = rt_mpc.dispatch(power_error_kw)
+            
+            # Calculate actual power values by adding corrections to the plan
+            p_bess_actual = p_bess_plan[k_sup] + p_bess_correction
+            p_sc_actual = p_sc_correction
+            p_grid_actual = p_grid_plan[k_sup] + p_grid_correction
+            p_dg_actual = p_dg_plan[k_sup]
+            
+            # --- Update System State ---
+            # FIX: Create the correct time axis for interpolation, matching the number of forecast points.
+            forecast_minutes = np.arange(config.SUPERVISORY_STEPS) * config.SUPERVISORY_TIMESTEP_MIN
+            t_out_interp = np.interp(k_total, forecast_minutes, forecasts['t_out_c'])
+            internal_gain_interp = forecasts['internal_gain_kw'][k_sup]
+
+            t_in = thermal_zone.step(t_out_interp, internal_gain_interp, q_hvac_plan[k_sup])
+            bess_soc = bess.step(p_bess_actual)
+            sc_soc = sc.step(p_sc_actual)
+            
+            # --- Record Data ---
+            step_cost = (p_grid_actual * config.GRID_PRICE_TOU[k_sup] / 60) + \
+                        (config.DG_COST_A * p_dg_actual**2 + config.DG_COST_B * p_dg_actual + (config.DG_COST_C if p_dg_actual > 0 else 0)) / 60
+            cumulative_cost += step_cost
+            
+            history['t_in_c'].append(t_in)
+            history['bess_soc'].append(bess_soc)
+            history['sc_soc'].append(sc_soc)
+            history['p_grid_kw'].append(p_grid_actual)
+            history['p_dg_kw'].append(p_dg_actual)
+            history['p_bess_kw'].append(p_bess_actual)
+            history['p_sc_kw'].append(p_sc_actual)
+            history['p_pv_kw'].append(real_measurements['pv_kw'])
+            total_load = real_measurements['uncontrollable_load_kw'] + p_hvac_plan[k_sup]
+            history['p_load_kw'].append(total_load)
+            history['cost'].append(cumulative_cost)
+            
+    print(f"✅ Simulation complete in {time.time() - start_time:.2f} seconds.")
     plot_results(history, forecasts)
 
 def plot_results(history, forecasts):
     """Generates plots to visualize the simulation outcome."""
-    hours = np.arange(config.TOTAL_STEPS)
+    minutes = np.arange(config.TOTAL_REALTIME_STEPS)
+    hours = minutes / 60.0
     
-    # Figure 1: Thermal Performance
-    fig, ax1 = plt.subplots(figsize=(12, 6))
+    # Fig 1: Thermal Performance
+    fig, ax1 = plt.subplots(figsize=(15, 7))
     ax1.plot(hours, history['t_in_c'], 'b-', lw=2, label='Indoor Temp (°C)')
     ax1.axhline(config.T_ZONE_MIN_C, color='k', linestyle='--', label='Comfort Band')
     ax1.axhline(config.T_ZONE_MAX_C, color='k', linestyle='--')
     ax1.set_xlabel('Hour of Day')
     ax1.set_ylabel('Temperature (°C)', color='b')
-    ax1.tick_params(axis='y', labelcolor='b')
-    ax1.set_title('Thermal Performance: Pre-cooling and Comfort Maintenance')
+    ax1.set_title('Thermal Performance with 1-Minute Resolution')
     ax1.grid(True)
     
     ax2 = ax1.twinx()
-    ax2.plot(hours, forecasts['t_out_c'], 'r:', label='Outdoor Temp (°C)')
+    forecast_hours = np.arange(config.SUPERVISORY_STEPS) * config.SUPERVISORY_TIMESTEP_MIN / 60.0
+    ax2.plot(forecast_hours, forecasts['t_out_c'], 'r:', label='Outdoor Temp (°C)')
     ax2.set_ylabel('Outdoor Temp (°C)', color='r')
-    ax2.tick_params(axis='y', labelcolor='r')
-    fig.legend(loc="upper right", bbox_to_anchor=(1,1), bbox_transform=ax1.transAxes)
+    fig.legend()
     
-    # Figure 2: Electrical Power Dispatch
-    plt.figure(figsize=(12, 8))
+    # Fig 2: Electrical Power Dispatch
+    plt.figure(figsize=(15, 10))
     plt.subplot(2, 1, 1)
-    plt.stackplot(hours, history['p_grid_kw'], history['p_pv_kw'], history['p_dg_kw'], history['p_bess_kw'],
-                  labels=['Grid', 'PV', 'DG', 'BESS Discharge'],
-                  colors=['gray', 'orange', 'red', 'green'])
+    plt.stackplot(hours, history['p_grid_kw'], history['p_pv_kw'], history['p_dg_kw'], 
+                  np.maximum(0, history['p_bess_kw']), np.maximum(0, history['p_sc_kw']),
+                  labels=['Grid', 'PV', 'DG', 'BESS Discharge', 'SC Discharge'],
+                  colors=['gray', 'orange', 'red', 'green', 'cyan'])
     plt.plot(hours, history['p_load_kw'], 'k--', label='Total Load')
     plt.ylabel('Power (kW)')
-    plt.title('Optimal Power Dispatch')
+    plt.title('Optimal Power Dispatch (1-Minute Resolution)')
     plt.legend(loc='upper left')
     plt.grid(True)
-
-    # Figure 3: BESS State of Charge
+    
+    # Fig 3: HESS State of Charge
     plt.subplot(2, 1, 2)
     plt.plot(hours, np.array(history['bess_soc']) * 100, 'm-', label='BESS SoC (%)')
+    plt.plot(hours, np.array(history['sc_soc']) * 100, 'c-', label='Supercapacitor SoC (%)')
     plt.ylabel('State of Charge (%)')
     plt.xlabel('Hour of Day')
-    plt.title('BESS Operation for Cost Arbitrage and Load Shaping')
+    plt.title('HESS Operation: BESS for Arbitrage, SC for Fluctuations')
     plt.grid(True)
     plt.ylim(0, 100)
+    plt.legend()
+    
     plt.tight_layout()
     plt.show()
 
 if __name__ == '__main__':
     run_simulation()
+
